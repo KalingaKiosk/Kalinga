@@ -6,7 +6,7 @@ import { createWorker } from 'tesseract.js';
 import { expectedIdLength, isValidId } from '@/lib/id-validation';
 
 const PICAMERA_URL = 'http://localhost:5555';
-const SCAN_ANGLES = [0, 90, 270, 180] as const;
+const SCAN_ANGLES = [0, 90, 180, 270] as const;
 
 interface InstitutionIDCaptureProps {
   role: 'student' | 'employee';
@@ -46,84 +46,48 @@ interface MemberInfo {
 }
 
 /**
- * Loads an HTMLImageElement from a data URL or blob URL safely.
+ * Rotates an image data URL clockwise by 0, 90, 180, or 270 degrees.
  */
-function loadImageElement(src: string): Promise<HTMLImageElement> {
+function rotateDataUrl(imageSrc: string, degrees: number): Promise<string> {
+  if (degrees % 360 === 0) return Promise.resolve(imageSrc);
+
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Failed to load captured image'));
-    img.src = src;
+    img.onload = () => {
+      const radians = (degrees * Math.PI) / 180;
+      const swapDimensions = degrees === 90 || degrees === 270;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = swapDimensions ? img.height : img.width;
+      canvas.height = swapDimensions ? img.width : img.height;
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        reject(new Error('Canvas 2D context unavailable'));
+        return;
+      }
+
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.rotate(radians);
+      ctx.drawImage(img, -img.width / 2, -img.height / 2);
+
+      resolve(canvas.toDataURL('image/png'));
+    };
+    img.onerror = () => reject(new Error('Failed to load image for rotation'));
+    img.src = imageSrc;
   });
 }
 
 /**
- * Rotates an image by 0, 90, 180, or 270 degrees and applies grayscale + contrast
- * enhancement + upscaling so Tesseract reliably reads small ID digits in any orientation.
+ * Converts a Blob into a base64 data URL for canvas rotation and OCR.
  */
-function prepareRotatedImageForOCR(img: HTMLImageElement, degrees: number): string {
-  const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
-
-  const swapDimensions = degrees === 90 || degrees === 270;
-  const rawW = swapDimensions ? img.naturalHeight || img.height : img.naturalWidth || img.width;
-  const rawH = swapDimensions ? img.naturalWidth || img.width : img.naturalHeight || img.height;
-
-  // Upscale smaller captures so small ID fonts have enough pixel height for Tesseract
-  const minDimension = Math.min(rawW, rawH);
-  const scale = minDimension > 0 && minDimension < 900 ? Math.min(2, 900 / minDimension) : 1;
-
-  canvas.width = Math.round(rawW * scale);
-  canvas.height = Math.round(rawH * scale);
-
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  ctx.save();
-  ctx.translate(canvas.width / 2, canvas.height / 2);
-  ctx.rotate((degrees * Math.PI) / 180);
-  ctx.scale(scale, scale);
-  const drawW = img.naturalWidth || img.width;
-  const drawH = img.naturalHeight || img.height;
-  ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
-  ctx.restore();
-
-  // Grayscale + contrast boost to separate dark ID digits from card backgrounds
-  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const data = imageData.data;
-  const contrast = 1.45;
-  const intercept = 128 * (1 - contrast);
-
-  for (let i = 0; i < data.length; i += 4) {
-    const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    const adjusted = Math.max(0, Math.min(255, gray * contrast + intercept));
-    data[i] = adjusted;
-    data[i + 1] = adjusted;
-    data[i + 2] = adjusted;
-  }
-
-  ctx.putImageData(imageData, 0, 0);
-  return canvas.toDataURL('image/png');
-}
-
-/**
- * Grabs a single frame from a live MJPEG <img> stream if the server /scan misses an angled card.
- */
-function captureFromStreamElement(): string | null {
-  const streamImg = document.querySelector<HTMLImageElement>('img[alt="PiCamera live stream"]');
-  if (!streamImg || !streamImg.complete || streamImg.naturalWidth === 0) return null;
-  try {
-    const canvas = document.createElement('canvas');
-    canvas.width = streamImg.naturalWidth;
-    canvas.height = streamImg.naturalHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.drawImage(streamImg, 0, 0);
-    return canvas.toDataURL('image/png');
-  } catch {
-    return null;
-  }
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(reader.result as string);
+    reader.onerror = () => reject(new Error('Failed to convert snapshot blob'));
+    reader.readAsDataURL(blob);
+  });
 }
 
 export default function InstitutionIDCapture({ role, onSubmit, onBack }: InstitutionIDCaptureProps) {
@@ -141,6 +105,7 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
   const [guardianContact, setGuardianContact] = useState('');
   const [allergies, setAllergies] = useState('');
   const [scanning, setScanning] = useState(false);
+  const [scanStatusText, setScanStatusText] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
   const [memberFound, setMemberFound] = useState<MemberInfo | null>(null);
   const [notFound, setNotFound] = useState(false);
@@ -168,50 +133,35 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
   }, []);
 
   // Extract ID from OCR text — supports LRN format (XX-XXXX-XXX), plain 9 digits (students),
-  // and plain 7 digits (employees), tolerant of OCR spaces/punctuation around dashes.
+  // and plain 7 digits (employees). Role determines which length is preferred.
   const extractID = useCallback((text: string): string | null => {
-    // 1. Formatted LRN with separators (e.g. 12-3456-789, 12 - 3456 - 789, 12–3456–789)
-    const lrnMatch = text.match(/(\d{2})\s*[-–—._]\s*(\d{4})\s*[-–—._]\s*(\d{3})/);
+    // LRN format always takes priority (formatted with dashes)
+    const lrnMatch = text.match(/\d{2}-\d{4}-\d{3}/);
     if (lrnMatch) {
-      return `${lrnMatch[1]}${lrnMatch[2]}${lrnMatch[3]}`;
+      return lrnMatch[0].replace(/-/g, '');
     }
-
-    // 2. Role-preferred digit length first, then fallback length (allowing optional spaces/dashes)
+    // Try the role-preferred length first, then the other
     const patterns = role === 'employee'
-      ? [
-          /(?<!\d)\d{7}(?!\d)/,
-          /(?<!\d)\d{9}(?!\d)/,
-          /(?<!\d)(\d{2})[\s-]*(\d{4})[\s-]*(\d{3})(?!\d)/,
-        ]
-      : [
-          /(?<!\d)\d{9}(?!\d)/,
-          /(?<!\d)(\d{2})[\s-]*(\d{4})[\s-]*(\d{3})(?!\d)/,
-          /(?<!\d)\d{7}(?!\d)/,
-        ];
-
+      ? [/\b\d{7}\b/, /\b\d{9}\b/]
+      : [/\b\d{9}\b/, /\b\d{7}\b/];
     for (const p of patterns) {
       const m = text.match(p);
-      if (m) {
-        const digits = m[0].replace(/\D/g, '');
-        if (digits.length === 9 || digits.length === 7) {
-          return digits;
-        }
-      }
+      if (m) return m[0];
     }
     return null;
   }, [role]);
 
-  // Runs Tesseract OCR across all 4 orientations (0°, 90°, 270°, 180°)
-  const recognizeAllOrientations = useCallback(async (baseImageSrc: string): Promise<string | null> => {
-    const img = await loadImageElement(baseImageSrc);
+  /**
+   * Scans an image at 0°, then rotates 90° clockwise repeatedly (90°, 180°, 270°)
+   * until an ID is detected or all 4 orientations have been checked.
+   */
+  const scanImageAllOrientations = useCallback(async (baseImageSrc: string): Promise<string | null> => {
     const worker = await createWorker('eng');
-
     try {
       for (const angle of SCAN_ANGLES) {
-        const processedDataUrl = prepareRotatedImageForOCR(img, angle);
-        if (!processedDataUrl) continue;
-
-        const { data: { text } } = await worker.recognize(processedDataUrl);
+        setScanStatusText(angle === 0 ? 'Scanning (0°)...' : `Rotating & scanning (${angle}°)...`);
+        const rotatedImage = await rotateDataUrl(baseImageSrc, angle);
+        const { data: { text } } = await worker.recognize(rotatedImage);
         const extracted = extractID(text);
         if (extracted) {
           return extracted;
@@ -220,6 +170,7 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
       return null;
     } finally {
       await worker.terminate();
+      setScanStatusText('');
     }
   }, [extractID]);
 
@@ -260,15 +211,13 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
     }
   }, [role]);
 
-  // Scan using PiCamera server, with 4-orientation client OCR fallback if card is portrait/angled
+  // Scan using PiCamera server (with 4-orientation client-side fallback if /scan misses)
   const scanWithPiCamera = useCallback(async () => {
     setScanning(true);
+    setScanStatusText('Scanning LRN...');
     setError('');
 
     try {
-      // Grab a frame from the live stream right at capture time in case we need 4-angle fallback
-      const streamSnapshot = captureFromStreamElement();
-
       const res = await fetch(`${PICAMERA_URL}/scan`);
       const data = await res.json();
 
@@ -279,53 +228,40 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
         return;
       }
 
-      // Fallback: check returned image, /capture endpoint, or live stream snapshot across 0°/90°/270°/180°
-      let fallbackSrc: string | null = null;
-      if (data.image) {
-        fallbackSrc = data.image.startsWith('data:')
-          ? data.image
-          : `data:image/jpeg;base64,${data.image}`;
-      } else {
+      // If PiCamera server returned a base64 image or exposes /snapshot, run 0° -> 90° -> 180° -> 270° OCR
+      let snapshotDataUrl: string | null = data.image || null;
+      if (!snapshotDataUrl) {
         try {
-          const snapRes = await fetch(`${PICAMERA_URL}/capture`, { signal: AbortSignal.timeout(1500) });
+          const snapRes = await fetch(`${PICAMERA_URL}/snapshot`);
           if (snapRes.ok) {
             const blob = await snapRes.blob();
-            fallbackSrc = URL.createObjectURL(blob);
+            snapshotDataUrl = await blobToDataUrl(blob);
           }
         } catch {
-          fallbackSrc = streamSnapshot;
+          // /snapshot not available on server
         }
       }
 
-      if (!fallbackSrc) {
-        fallbackSrc = streamSnapshot;
-      }
-
-      if (fallbackSrc) {
-        try {
-          const extracted = await recognizeAllOrientations(fallbackSrc);
-          if (extracted) {
-            setInstitutionId(extracted);
-            setMode('manual');
-            await lookupMember(extracted);
-            return;
-          }
-        } finally {
-          if (fallbackSrc.startsWith('blob:')) {
-            URL.revokeObjectURL(fallbackSrc);
-          }
+      if (snapshotDataUrl) {
+        const extracted = await scanImageAllOrientations(snapshotDataUrl);
+        if (extracted) {
+          setInstitutionId(extracted);
+          setMode('manual');
+          await lookupMember(extracted);
+          return;
         }
       }
 
-      setError('Could not detect LRN number. Please try again or enter manually.');
+      setError('Could not detect LRN number in any orientation. Please try again or enter manually.');
     } catch {
       setError('PiCamera server not responding. Please enter the ID manually.');
     } finally {
       setScanning(false);
+      setScanStatusText('');
     }
-  }, [lookupMember, recognizeAllOrientations]);
+  }, [lookupMember, scanImageAllOrientations]);
 
-  // Scan using browser webcam + tesseract.js across all 4 orientations
+  // Scan using browser webcam + tesseract.js across all 4 orientations (0°, 90°, 180°, 270°)
   const scanWithWebcam = useCallback(async () => {
     if (!webcamRef.current) return;
     const screenshot = webcamRef.current.getScreenshot();
@@ -338,20 +274,21 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
     setError('');
 
     try {
-      const extracted = await recognizeAllOrientations(screenshot);
+      const extracted = await scanImageAllOrientations(screenshot);
       if (extracted) {
         setInstitutionId(extracted);
         setMode('manual');
         await lookupMember(extracted);
       } else {
-        setError('Could not find LRN / Institution ID. Please try again or enter manually.');
+        setError('Could not find LRN / Institution ID in any orientation. Please try again or enter manually.');
       }
     } catch {
       setError('OCR processing failed. Please enter the ID manually.');
     } finally {
       setScanning(false);
+      setScanStatusText('');
     }
-  }, [lookupMember, recognizeAllOrientations]);
+  }, [lookupMember, scanImageAllOrientations]);
 
   const handleIDChange = (value: string) => {
     const maxLimit = expectedIdLength(role);
@@ -473,246 +410,3 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
                 <>
                   <div className="overflow-hidden rounded-2xl bg-black">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={`${PICAMERA_URL}/stream`}
-                      alt="PiCamera live stream"
-                      crossOrigin="anonymous"
-                      className="w-full"
-                    />
-                  </div>
-                  <div className="rounded-xl p-3 text-center text-sm" style={{ background: '#eef0ff', color: '#6c63ff' }}>
-                    <div className="flex items-center justify-center gap-2">
-                      <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-green-500" />
-                      PiCamera Live — Position the ID card so the LRN is clearly visible
-                    </div>
-                  </div>
-                  <button
-                    onClick={scanWithPiCamera}
-                    disabled={scanning}
-                    className="w-full rounded-xl py-4 text-sm font-semibold text-white transition-all disabled:opacity-50"
-                    style={{ background: '#1a1a4e' }}
-                  >
-                    {scanning ? (
-                      <span className="flex items-center justify-center gap-2">
-                        <svg className="h-5 w-5 animate-spin" viewBox="0 0 24 24" fill="none">
-                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                        </svg>
-                        Scanning LRN...
-                      </span>
-                    ) : 'Capture & Scan LRN'}
-                  </button>
-                </>
-              ) : (
-                /* Browser Webcam Fallback */
-                <>
-                  <div className="overflow-hidden rounded-2xl bg-black">
-                    <Webcam
-                      ref={webcamRef}
-                      audio={false}
-                      screenshotFormat="image/png"
-                      videoConstraints={{ facingMode: 'environment', width: 1280, height: 720 }}
-                      className="w-full"
-                    />
-                  </div>
-                  <div className="rounded-xl p-3 text-center text-sm" style={{ background: '#eef0ff', color: '#6c63ff' }}>
-                    Position the ID card so the number is clearly visible
-                  </div>
-                  <button
-                    onClick={scanWithWebcam}
-                    disabled={scanning}
-                    className="w-full rounded-xl py-4 text-sm font-semibold text-white transition-all disabled:opacity-50"
-                    style={{ background: '#1a1a4e' }}
-                  >
-                    {scanning ? (
-                      <span className="flex items-center justify-center gap-2">
-                        <svg className="h-5 w-5 animate-spin" viewBox="0 0 24 24" fill="none">
-                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                        </svg>
-                        Scanning...
-                      </span>
-                    ) : 'Capture & Scan'}
-                  </button>
-                </>
-              )}
-              <button onClick={() => setMode('manual')} className="w-full py-2 text-sm" style={{ color: '#6c63ff' }}>
-                {`Enter ${expectedIdLength(role)}-digit ${role === 'employee' ? 'Employee' : 'Institution'} ID manually instead`}
-              </button>
-            </div>
-          )}
-
-          {/* Manual Entry */}
-          {mode === 'manual' && (
-            <div className="space-y-4">
-              {/* Institution ID */}
-              <div className="rounded-2xl bg-white p-6 shadow-sm">
-                <label className="block text-sm font-medium text-gray-700">{role === 'employee' ? 'Employee ID' : 'LRN / Institution ID'}</label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={institutionId}
-                  onChange={(e) => handleIDChange(e.target.value)}
-                  placeholder={`Enter ${expectedIdLength(role)}-digit ${role === 'employee' ? 'Employee' : 'Institution'} ID`}
-                  className="mt-2 w-full rounded-xl border-2 border-gray-200 px-4 py-3 text-center font-mono text-xl tracking-widest text-gray-900 transition-colors focus:border-indigo-500"
-                  maxLength={11}
-                />
-                <div className="mt-1 text-center text-xs text-gray-400">{institutionId.length}/{expectedIdLength(role)} digits</div>
-
-                {lookingUp && (
-                  <div className="mt-3 flex items-center justify-center gap-2 text-sm" style={{ color: '#6c63ff' }}>
-                    <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
-                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                    </svg>
-                    Looking up member...
-                  </div>
-                )}
-
-                {memberFound && (
-                  <div className="mt-3 rounded-xl border border-green-200 bg-green-50 p-3">
-                    <div className="flex items-center gap-2 text-sm font-semibold text-green-700">
-                      <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                      </svg>
-                      Member Found — Info Auto-filled
-                    </div>
-                  </div>
-                )}
-
-                {notFound && (
-                  <div className="mt-3 rounded-xl border border-yellow-200 bg-yellow-50 p-3">
-                    <div className="text-sm font-semibold text-yellow-700">Member Not Found</div>
-                    <p className="mt-1 text-xs text-yellow-600">Please fill in the details below to register.</p>
-                  </div>
-                )}
-              </div>
-
-              {/* Patient Information — Clinic Admission Slip */}
-              <div className="rounded-2xl bg-white p-6 shadow-sm">
-                <h3 className="mb-4 text-sm font-bold uppercase tracking-wider text-gray-500">Patient Information</h3>
-
-                <label className="block text-sm font-medium text-gray-700">Full Name</label>
-                <input
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="Enter full name"
-                  className={inputClass}
-                />
-
-                {/* Sex */}
-                <label className="mt-4 block text-sm font-medium text-gray-700">Sex</label>
-                <div className="mt-1 flex gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setSex('Male')}
-                    className={`flex-1 rounded-xl border-2 py-3 text-sm font-semibold transition-colors ${
-                      sex === 'Male' ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-gray-200 text-gray-600 hover:border-indigo-200'
-                    }`}
-                  >
-                    Male
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSex('Female')}
-                    className={`flex-1 rounded-xl border-2 py-3 text-sm font-semibold transition-colors ${
-                      sex === 'Female' ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-gray-200 text-gray-600 hover:border-indigo-200'
-                    }`}
-                  >
-                    Female
-                  </button>
-                </div>
-
-                {/* Age */}
-                <label className="mt-4 block text-sm font-medium text-gray-700">Age</label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={age}
-                  onChange={(e) => setAge(e.target.value.replace(/\D/g, '').slice(0, 3))}
-                  placeholder="Enter age"
-                  className={inputClass}
-                />
-
-                {/* Conditional: Student fields */}
-                {role === 'student' && (
-                  <>
-                    <label className="mt-4 block text-sm font-medium text-gray-700">Grade Level</label>
-                    <select
-                      value={gradeLevel}
-                      onChange={(e) => setGradeLevel(e.target.value)}
-                      className={inputClass}
-                    >
-                      <option value="">-- Select Grade Level --</option>
-                      <option value="Grade 7">Grade 7</option>
-                      <option value="Grade 8">Grade 8</option>
-                      <option value="Grade 9">Grade 9</option>
-                      <option value="Grade 10">Grade 10</option>
-                      <option value="Grade 11">Grade 11</option>
-                      <option value="Grade 12">Grade 12</option>
-                    </select>
-
-                    <label className="mt-4 block text-sm font-medium text-gray-700">Section</label>
-                    <input
-                      type="text"
-                      value={section}
-                      onChange={(e) => setSection(e.target.value)}
-                      placeholder="Enter section"
-                      className={inputClass}
-                    />
-                  </>
-                )}
-
-                {/* Conditional: Employee fields */}
-                {role === 'employee' && (
-                  <>
-                    <label className="mt-4 block text-sm font-medium text-gray-700">Department / Position</label>
-                    <input
-                      type="text"
-                      value={department}
-                      onChange={(e) => setDepartment(e.target.value)}
-                      placeholder="Enter department or position"
-                      className={inputClass}
-                    />
-                  </>
-                )}
-
-                <label className="mt-4 block text-sm font-medium text-gray-700">Address</label>
-                <input
-                  type="text"
-                  value={address}
-                  onChange={(e) => setAddress(e.target.value)}
-                  placeholder="Enter address"
-                  className={inputClass}
-                />
-
-                <label className="mt-4 block text-sm font-medium text-gray-700">Contact Number</label>
-                <input
-                  type="text"
-                  inputMode="tel"
-                  value={contactNumber}
-                  onChange={(e) => setContactNumber(e.target.value)}
-                  placeholder="e.g., 09171234567"
-                  className={inputClass}
-                />
-              </div>
-
-              {/* Guardian Info (Students only) */}
-              {role === 'student' && (
-                <div className="rounded-2xl bg-white p-6 shadow-sm">
-                  <h3 className="mb-4 text-sm font-bold uppercase tracking-wider text-gray-500">Parent / Guardian</h3>
-
-                  <label className="block text-sm font-medium text-gray-700">Guardian Name</label>
-                  <input
-                    type="text"
-                    value={guardianName}
-                    onChange={(e) => setGuardianName(e.target.value)}
-                    placeholder="Enter parent/guardian name"
-                    className={inputClass}
-                  />
-
-                  <label className="mt-4 block text-sm font-medium text-gray-700">Guardian Contact Number</label>
-                  <input
-                    type="text"
-                    input
