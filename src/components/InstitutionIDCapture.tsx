@@ -6,6 +6,7 @@ import { createWorker } from 'tesseract.js';
 import { expectedIdLength, isValidId } from '@/lib/id-validation';
 
 const PICAMERA_URL = 'http://localhost:5555';
+const SCAN_ANGLES = [0, 90, 270, 180] as const;
 
 interface InstitutionIDCaptureProps {
   role: 'student' | 'employee';
@@ -42,6 +43,39 @@ interface MemberInfo {
   guardian_name: string;
   guardian_contact: string;
   allergies: string;
+}
+
+/**
+ * Rotates an image (data URL or blob URL) by 0, 90, 180, or 270 degrees
+ * using an offscreen HTML5 Canvas, adjusting dimensions for portrait/landscape swaps.
+ */
+function rotateImage(src: string, degrees: number): Promise<string> {
+  if (degrees === 0) return Promise.resolve(src);
+
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        reject(new Error('Failed to create canvas context'));
+        return;
+      }
+
+      const swapDimensions = degrees === 90 || degrees === 270;
+      canvas.width = swapDimensions ? img.height : img.width;
+      canvas.height = swapDimensions ? img.width : img.height;
+
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.rotate((degrees * Math.PI) / 180);
+      ctx.drawImage(img, -img.width / 2, -img.height / 2);
+
+      resolve(canvas.toDataURL('image/png'));
+    };
+    img.onerror = () => reject(new Error('Failed to load image for rotation'));
+    img.src = src;
+  });
 }
 
 export default function InstitutionIDCapture({ role, onSubmit, onBack }: InstitutionIDCaptureProps) {
@@ -87,7 +121,7 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
 
   // Extract ID from OCR text — supports LRN format (XX-XXXX-XXX), plain 9 digits (students),
   // and plain 7 digits (employees). Role determines which length is preferred.
-  const extractID = (text: string): string | null => {
+  const extractID = useCallback((text: string): string | null => {
     // LRN format always takes priority (formatted with dashes)
     const lrnMatch = text.match(/\d{2}-\d{4}-\d{3}/);
     if (lrnMatch) {
@@ -102,62 +136,25 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
       if (m) return m[0];
     }
     return null;
-  };
+  }, [role]);
 
-  // Scan using PiCamera server
-  const scanWithPiCamera = useCallback(async () => {
-    setScanning(true);
-    setError('');
-
+  // Runs Tesseract OCR across all 4 orientations (0°, 90°, 270°, 180°) on a captured image
+  const recognizeAllOrientations = useCallback(async (baseImageSrc: string): Promise<string | null> => {
+    const worker = await createWorker('eng');
     try {
-      const res = await fetch(`${PICAMERA_URL}/scan`);
-      const data = await res.json();
-
-      if (data.found && data.lrn_digits) {
-        setInstitutionId(data.lrn_digits);
-        setMode('manual');
-        await lookupMember(data.lrn_digits);
-      } else {
-        setError('Could not detect LRN number. Please try again or enter manually.');
+      for (const angle of SCAN_ANGLES) {
+        const rotatedSrc = await rotateImage(baseImageSrc, angle);
+        const { data: { text } } = await worker.recognize(rotatedSrc);
+        const extracted = extractID(text);
+        if (extracted) {
+          return extracted;
+        }
       }
-    } catch {
-      setError('PiCamera server not responding. Please enter the ID manually.');
+      return null;
     } finally {
-      setScanning(false);
-    }
-  }, []);
-
-  // Scan using browser webcam + tesseract.js
-  const scanWithWebcam = useCallback(async () => {
-    if (!webcamRef.current) return;
-    const screenshot = webcamRef.current.getScreenshot();
-    if (!screenshot) {
-      setError('Failed to capture image. Please try again.');
-      return;
-    }
-
-    setScanning(true);
-    setError('');
-
-    try {
-      const worker = await createWorker('eng');
-      const { data: { text } } = await worker.recognize(screenshot);
       await worker.terminate();
-
-      const extracted = extractID(text);
-      if (extracted) {
-        setInstitutionId(extracted);
-        setMode('manual');
-        await lookupMember(extracted);
-      } else {
-        setError('Could not find LRN / Institution ID. Please try again or enter manually.');
-      }
-    } catch {
-      setError('OCR processing failed. Please enter the ID manually.');
-    } finally {
-      setScanning(false);
     }
-  }, []);
+  }, [extractID]);
 
   const populateFromMember = (member: MemberInfo) => {
     setName(member.member_name);
@@ -173,7 +170,7 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
     setAllergies(member.allergies || '');
   };
 
-  const lookupMember = async (idValue: string) => {
+  const lookupMember = useCallback(async (idValue: string) => {
     if (!isValidId(idValue, role)) return;
 
     setLookingUp(true);
@@ -194,7 +191,94 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
     } finally {
       setLookingUp(false);
     }
-  };
+  }, [role]);
+
+  // Scan using PiCamera server (with client-side 4-orientation fallback if image is returned or server misses angled ID)
+  const scanWithPiCamera = useCallback(async () => {
+    setScanning(true);
+    setError('');
+
+    try {
+      const res = await fetch(`${PICAMERA_URL}/scan?multi_orientation=true`);
+      const data = await res.json();
+
+      if (data.found && data.lrn_digits) {
+        setInstitutionId(data.lrn_digits);
+        setMode('manual');
+        await lookupMember(data.lrn_digits);
+        return;
+      }
+
+      // If PiCamera server returned an image (base64) or exposes a capture endpoint,
+      // run client-side 0°/90°/270°/180° OCR fallback so rotated cards aren't missed
+      let fallbackSrc: string | null = null;
+      if (data.image) {
+        fallbackSrc = data.image.startsWith('data:')
+          ? data.image
+          : `data:image/jpeg;base64,${data.image}`;
+      } else {
+        try {
+          const snapRes = await fetch(`${PICAMERA_URL}/capture`);
+          if (snapRes.ok) {
+            const blob = await snapRes.blob();
+            fallbackSrc = URL.createObjectURL(blob);
+          }
+        } catch {
+          // Capture endpoint not available; fall through to error message
+        }
+      }
+
+      if (fallbackSrc) {
+        try {
+          const extracted = await recognizeAllOrientations(fallbackSrc);
+          if (extracted) {
+            setInstitutionId(extracted);
+            setMode('manual');
+            await lookupMember(extracted);
+            return;
+          }
+        } finally {
+          if (fallbackSrc.startsWith('blob:')) {
+            URL.revokeObjectURL(fallbackSrc);
+          }
+        }
+      }
+
+      setError('Could not detect LRN number. Please try again or enter manually.');
+    } catch {
+      setError('PiCamera server not responding. Please enter the ID manually.');
+    } finally {
+      setScanning(false);
+    }
+  }, [lookupMember, recognizeAllOrientations]);
+
+  // Scan using browser webcam + tesseract.js across 0°, 90°, 270°, and 180°
+  const scanWithWebcam = useCallback(async () => {
+    if (!webcamRef.current) return;
+    const screenshot = webcamRef.current.getScreenshot();
+    if (!screenshot) {
+      setError('Failed to capture image. Please try again.');
+      return;
+    }
+
+    setScanning(true);
+    setError('');
+
+    try {
+      const extracted = await recognizeAllOrientations(screenshot);
+      if (extracted) {
+        setInstitutionId(extracted);
+        setMode('manual');
+        await lookupMember(extracted);
+      } else {
+        setError('Could not find LRN / Institution ID. Please try again or enter manually.');
+      }
+    } catch {
+      setError('OCR processing failed. Please enter the ID manually.');
+    } finally {
+      setScanning(false);
+    }
+  }, [lookupMember, recognizeAllOrientations]);
 
   const handleIDChange = (value: string) => {
     const maxLimit = expectedIdLength(role);
@@ -284,322 +368,4 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
                   </div>
                   {piCameraChecked && piCameraAvailable && (
                     <div className="mt-1 flex items-center gap-1 text-xs text-green-600">
-                      <span className="inline-block h-2 w-2 rounded-full bg-green-500" />
-                      PiCamera Connected
-                    </div>
-                  )}
-                </div>
-              </button>
-
-              <button
-                onClick={() => setMode('manual')}
-                className="flex w-full items-center gap-4 rounded-2xl bg-white p-5 shadow-sm transition-all hover:shadow-md"
-              >
-                <div className="flex h-14 w-14 items-center justify-center rounded-xl" style={{ background: '#f0fdf4' }}>
-                  <svg className="h-7 w-7 text-green-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                  </svg>
-                </div>
-                <div className="text-left">
-                  <div className="font-semibold text-gray-900">Enter Manually</div>
-                  <div className="text-sm text-gray-500">{`Type the ${expectedIdLength(role)}-digit ${role === 'employee' ? 'Employee' : 'Institution'} ID`}</div>
-                </div>
-              </button>
-            </div>
-          )}
-
-          {/* Camera Mode */}
-          {mode === 'camera' && (
-            <div className="space-y-4">
-              {piCameraAvailable ? (
-                /* PiCamera Mode — live MJPEG stream from Python server */
-                <>
-                  <div className="overflow-hidden rounded-2xl bg-black">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={`${PICAMERA_URL}/stream`}
-                      alt="PiCamera live stream"
-                      className="w-full"
-                    />
-                  </div>
-                  <div className="rounded-xl p-3 text-center text-sm" style={{ background: '#eef0ff', color: '#6c63ff' }}>
-                    <div className="flex items-center justify-center gap-2">
-                      <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-green-500" />
-                      PiCamera Live — Position the ID card so the LRN is clearly visible
-                    </div>
-                  </div>
-                  <button
-                    onClick={scanWithPiCamera}
-                    disabled={scanning}
-                    className="w-full rounded-xl py-4 text-sm font-semibold text-white transition-all disabled:opacity-50"
-                    style={{ background: '#1a1a4e' }}
-                  >
-                    {scanning ? (
-                      <span className="flex items-center justify-center gap-2">
-                        <svg className="h-5 w-5 animate-spin" viewBox="0 0 24 24" fill="none">
-                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                        </svg>
-                        Scanning LRN...
-                      </span>
-                    ) : 'Capture & Scan LRN'}
-                  </button>
-                </>
-              ) : (
-                /* Browser Webcam Fallback */
-                <>
-                  <div className="overflow-hidden rounded-2xl bg-black">
-                    <Webcam
-                      ref={webcamRef}
-                      audio={false}
-                      screenshotFormat="image/png"
-                      videoConstraints={{ facingMode: 'environment', width: 1280, height: 720 }}
-                      className="w-full"
-                    />
-                  </div>
-                  <div className="rounded-xl p-3 text-center text-sm" style={{ background: '#eef0ff', color: '#6c63ff' }}>
-                    Position the ID card so the number is clearly visible
-                  </div>
-                  <button
-                    onClick={scanWithWebcam}
-                    disabled={scanning}
-                    className="w-full rounded-xl py-4 text-sm font-semibold text-white transition-all disabled:opacity-50"
-                    style={{ background: '#1a1a4e' }}
-                  >
-                    {scanning ? (
-                      <span className="flex items-center justify-center gap-2">
-                        <svg className="h-5 w-5 animate-spin" viewBox="0 0 24 24" fill="none">
-                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                        </svg>
-                        Scanning...
-                      </span>
-                    ) : 'Capture & Scan'}
-                  </button>
-                </>
-              )}
-              <button onClick={() => setMode('manual')} className="w-full py-2 text-sm" style={{ color: '#6c63ff' }}>
-                {`Enter ${expectedIdLength(role)}-digit ${role === 'employee' ? 'Employee' : 'Institution'} ID manually instead`}
-              </button>
-            </div>
-          )}
-
-          {/* Manual Entry */}
-          {mode === 'manual' && (
-            <div className="space-y-4">
-              {/* Institution ID */}
-              <div className="rounded-2xl bg-white p-6 shadow-sm">
-                <label className="block text-sm font-medium text-gray-700">{role === 'employee' ? 'Employee ID' : 'LRN / Institution ID'}</label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={institutionId}
-                  onChange={(e) => handleIDChange(e.target.value)}
-                  placeholder={`Enter ${expectedIdLength(role)}-digit ${role === 'employee' ? 'Employee' : 'Institution'} ID`}
-                  className="mt-2 w-full rounded-xl border-2 border-gray-200 px-4 py-3 text-center font-mono text-xl tracking-widest text-gray-900 transition-colors focus:border-indigo-500"
-                  maxLength={11}
-                />
-                <div className="mt-1 text-center text-xs text-gray-400">{institutionId.length}/{expectedIdLength(role)} digits</div>
-
-                {lookingUp && (
-                  <div className="mt-3 flex items-center justify-center gap-2 text-sm" style={{ color: '#6c63ff' }}>
-                    <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
-                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                    </svg>
-                    Looking up member...
-                  </div>
-                )}
-
-                {memberFound && (
-                  <div className="mt-3 rounded-xl border border-green-200 bg-green-50 p-3">
-                    <div className="flex items-center gap-2 text-sm font-semibold text-green-700">
-                      <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                      </svg>
-                      Member Found — Info Auto-filled
-                    </div>
-                  </div>
-                )}
-
-                {notFound && (
-                  <div className="mt-3 rounded-xl border border-yellow-200 bg-yellow-50 p-3">
-                    <div className="text-sm font-semibold text-yellow-700">Member Not Found</div>
-                    <p className="mt-1 text-xs text-yellow-600">Please fill in the details below to register.</p>
-                  </div>
-                )}
-              </div>
-
-              {/* Patient Information — Clinic Admission Slip */}
-              <div className="rounded-2xl bg-white p-6 shadow-sm">
-                <h3 className="mb-4 text-sm font-bold uppercase tracking-wider text-gray-500">Patient Information</h3>
-
-                <label className="block text-sm font-medium text-gray-700">Full Name</label>
-                <input
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="Enter full name"
-                  className={inputClass}
-                />
-
-                {/* Sex */}
-                <label className="mt-4 block text-sm font-medium text-gray-700">Sex</label>
-                <div className="mt-1 flex gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setSex('Male')}
-                    className={`flex-1 rounded-xl border-2 py-3 text-sm font-semibold transition-colors ${
-                      sex === 'Male' ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-gray-200 text-gray-600 hover:border-indigo-200'
-                    }`}
-                  >
-                    Male
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSex('Female')}
-                    className={`flex-1 rounded-xl border-2 py-3 text-sm font-semibold transition-colors ${
-                      sex === 'Female' ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-gray-200 text-gray-600 hover:border-indigo-200'
-                    }`}
-                  >
-                    Female
-                  </button>
-                </div>
-
-                {/* Age */}
-                <label className="mt-4 block text-sm font-medium text-gray-700">Age</label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={age}
-                  onChange={(e) => setAge(e.target.value.replace(/\D/g, '').slice(0, 3))}
-                  placeholder="Enter age"
-                  className={inputClass}
-                />
-
-                {/* Conditional: Student fields */}
-                {role === 'student' && (
-                  <>
-                    <label className="mt-4 block text-sm font-medium text-gray-700">Grade Level</label>
-                    <select
-                      value={gradeLevel}
-                      onChange={(e) => setGradeLevel(e.target.value)}
-                      className={inputClass}
-                    >
-                      <option value="">-- Select Grade Level --</option>
-                      <option value="Grade 7">Grade 7</option>
-                      <option value="Grade 8">Grade 8</option>
-                      <option value="Grade 9">Grade 9</option>
-                      <option value="Grade 10">Grade 10</option>
-                      <option value="Grade 11">Grade 11</option>
-                      <option value="Grade 12">Grade 12</option>
-                    </select>
-
-                    <label className="mt-4 block text-sm font-medium text-gray-700">Section</label>
-                    <input
-                      type="text"
-                      value={section}
-                      onChange={(e) => setSection(e.target.value)}
-                      placeholder="Enter section"
-                      className={inputClass}
-                    />
-                  </>
-                )}
-
-                {/* Conditional: Employee fields */}
-                {role === 'employee' && (
-                  <>
-                    <label className="mt-4 block text-sm font-medium text-gray-700">Department / Position</label>
-                    <input
-                      type="text"
-                      value={department}
-                      onChange={(e) => setDepartment(e.target.value)}
-                      placeholder="Enter department or position"
-                      className={inputClass}
-                    />
-                  </>
-                )}
-
-                <label className="mt-4 block text-sm font-medium text-gray-700">Address</label>
-                <input
-                  type="text"
-                  value={address}
-                  onChange={(e) => setAddress(e.target.value)}
-                  placeholder="Enter address"
-                  className={inputClass}
-                />
-
-                <label className="mt-4 block text-sm font-medium text-gray-700">Contact Number</label>
-                <input
-                  type="text"
-                  inputMode="tel"
-                  value={contactNumber}
-                  onChange={(e) => setContactNumber(e.target.value)}
-                  placeholder="e.g., 09171234567"
-                  className={inputClass}
-                />
-              </div>
-
-              {/* Guardian Info (Students only) */}
-              {role === 'student' && (
-                <div className="rounded-2xl bg-white p-6 shadow-sm">
-                  <h3 className="mb-4 text-sm font-bold uppercase tracking-wider text-gray-500">Parent / Guardian</h3>
-
-                  <label className="block text-sm font-medium text-gray-700">Guardian Name</label>
-                  <input
-                    type="text"
-                    value={guardianName}
-                    onChange={(e) => setGuardianName(e.target.value)}
-                    placeholder="Enter parent/guardian name"
-                    className={inputClass}
-                  />
-
-                  <label className="mt-4 block text-sm font-medium text-gray-700">Guardian Contact Number</label>
-                  <input
-                    type="text"
-                    inputMode="tel"
-                    value={guardianContact}
-                    onChange={(e) => setGuardianContact(e.target.value)}
-                    placeholder="e.g., 09171234567"
-                    className={inputClass}
-                  />
-                </div>
-              )}
-
-              {/* Allergies */}
-              <div className="rounded-2xl bg-white p-6 shadow-sm">
-                <label className="block text-sm font-medium text-gray-700">Known Allergies</label>
-                <input
-                  type="text"
-                  value={allergies}
-                  onChange={(e) => setAllergies(e.target.value)}
-                  placeholder="e.g., Peanuts, Penicillin (or leave blank)"
-                  className={inputClass}
-                />
-              </div>
-            </div>
-          )}
-
-          {error && (
-            <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-600">{error}</div>
-          )}
-        </div>
-      </div>
-
-      {mode === 'manual' && (
-        <div className="border-t bg-white px-6 py-4">
-          <div className="mx-auto max-w-md">
-            <button
-              onClick={handleSubmit}
-              disabled={!isValidId(institutionId, role) || !name.trim() || !sex}
-              className="w-full rounded-xl py-4 text-sm font-semibold text-white transition-all disabled:cursor-not-allowed disabled:opacity-40"
-              style={{ background: '#1a1a4e' }}
-            >
-              Continue to Vital Signs
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
+                      <span className="inline-block h-2 w-2 rounded-full bg-green-500
