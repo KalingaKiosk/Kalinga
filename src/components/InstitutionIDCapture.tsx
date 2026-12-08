@@ -116,7 +116,6 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
 
   const roleLabel = role === 'student' ? 'Student' : 'Employee';
 
-  // Check if PiCamera server is available on mount
   useEffect(() => {
     const checkPiCamera = async () => {
       try {
@@ -132,15 +131,11 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
     checkPiCamera();
   }, []);
 
-  // Extract ID from OCR text — supports LRN format (XX-XXXX-XXX), plain 9 digits (students),
-  // and plain 7 digits (employees). Role determines which length is preferred.
   const extractID = useCallback((text: string): string | null => {
-    // LRN format always takes priority (formatted with dashes)
     const lrnMatch = text.match(/\d{2}-\d{4}-\d{3}/);
     if (lrnMatch) {
       return lrnMatch[0].replace(/-/g, '');
     }
-    // Try the role-preferred length first, then the other
     const patterns = role === 'employee'
       ? [/\b\d{7}\b/, /\b\d{9}\b/]
       : [/\b\d{9}\b/, /\b\d{7}\b/];
@@ -151,10 +146,6 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
     return null;
   }, [role]);
 
-  /**
-   * Scans an image at 0°, then rotates 90° clockwise repeatedly (90°, 180°, 270°)
-   * until an ID is detected or all 4 orientations have been checked.
-   */
   const scanImageAllOrientations = useCallback(async (baseImageSrc: string): Promise<string | null> => {
     const worker = await createWorker('eng');
     try {
@@ -211,7 +202,6 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
     }
   }, [role]);
 
-  // Scan using PiCamera server (with 4-orientation client-side fallback if /scan misses)
   const scanWithPiCamera = useCallback(async () => {
     setScanning(true);
     setScanStatusText('Scanning LRN...');
@@ -228,7 +218,6 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
         return;
       }
 
-      // If PiCamera server returned a base64 image or exposes /snapshot, run 0° -> 90° -> 180° -> 270° OCR
       let snapshotDataUrl: string | null = data.image || null;
       if (!snapshotDataUrl) {
         try {
@@ -261,7 +250,6 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
     }
   }, [lookupMember, scanImageAllOrientations]);
 
-  // Scan using browser webcam + tesseract.js across all 4 orientations (0°, 90°, 180°, 270°)
   const scanWithWebcam = useCallback(async () => {
     if (!webcamRef.current) return;
     const screenshot = webcamRef.current.getScreenshot();
@@ -406,7 +394,292 @@ export default function InstitutionIDCapture({ role, onSubmit, onBack }: Institu
           {mode === 'camera' && (
             <div className="space-y-4">
               {piCameraAvailable ? (
-                /* PiCamera Mode — live MJPEG stream from Python server */
                 <>
                   <div className="overflow-hidden rounded-2xl bg-black">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={`${PICAMERA_URL}/stream`}
+                      alt="PiCamera live stream"
+                      className="w-full"
+                    />
+                  </div>
+                  <div className="rounded-xl p-3 text-center text-sm" style={{ background: '#eef0ff', color: '#6c63ff' }}>
+                    <div className="flex items-center justify-center gap-2">
+                      <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-green-500" />
+                      PiCamera Live — Position the ID card so the LRN is clearly visible
+                    </div>
+                  </div>
+                  <button
+                    onClick={scanWithPiCamera}
+                    disabled={scanning}
+                    className="w-full rounded-xl py-4 text-sm font-semibold text-white transition-all disabled:opacity-50"
+                    style={{ background: '#1a1a4e' }}
+                  >
+                    {scanning ? (
+                      <span className="flex items-center justify-center gap-2">
+                        <svg className="h-5 w-5 animate-spin" viewBox="0 0 24 24" fill="none">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                        </svg>
+                        {scanStatusText || 'Scanning LRN...'}
+                      </span>
+                    ) : 'Capture & Scan LRN'}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="overflow-hidden rounded-2xl bg-black">
+                    <Webcam
+                      ref={webcamRef}
+                      audio={false}
+                      screenshotFormat="image/png"
+                      videoConstraints={{ facingMode: 'environment', width: 1280, height: 720 }}
+                      className="w-full"
+                    />
+                  </div>
+                  <div className="rounded-xl p-3 text-center text-sm" style={{ background: '#eef0ff', color: '#6c63ff' }}>
+                    Position the ID card so the number is clearly visible (auto-rotates all angles)
+                  </div>
+                  <button
+                    onClick={scanWithWebcam}
+                    disabled={scanning}
+                    className="w-full rounded-xl py-4 text-sm font-semibold text-white transition-all disabled:opacity-50"
+                    style={{ background: '#1a1a4e' }}
+                  >
+                    {scanning ? (
+                      <span className="flex items-center justify-center gap-2">
+                        <svg className="h-5 w-5 animate-spin" viewBox="0 0 24 24" fill="none">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                        </svg>
+                        {scanStatusText || 'Scanning...'}
+                      </span>
+                    ) : 'Capture & Scan'}
+                  </button>
+                </>
+              )}
+              <button onClick={() => setMode('manual')} className="w-full py-2 text-sm" style={{ color: '#6c63ff' }}>
+                {`Enter ${expectedIdLength(role)}-digit ${role === 'employee' ? 'Employee' : 'Institution'} ID manually instead`}
+              </button>
+            </div>
+          )}
+
+          {/* Manual Entry */}
+          {mode === 'manual' && (
+            <div className="space-y-4">
+              {/* Institution ID */}
+              <div className="rounded-2xl bg-white p-6 shadow-sm">
+                <label className="block text-sm font-medium text-gray-700">{role === 'employee' ? 'Employee ID' : 'LRN / Institution ID'}</label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={institutionId}
+                  onChange={(e) => handleIDChange(e.target.value)}
+                  placeholder={`Enter ${expectedIdLength(role)}-digit ${role === 'employee' ? 'Employee' : 'Institution'} ID`}
+                  className="mt-2 w-full rounded-xl border-2 border-gray-200 px-4 py-3 text-center font-mono text-xl tracking-widest text-gray-900 transition-colors focus:border-indigo-500"
+                  maxLength={11}
+                />
+                <div className="mt-1 text-center text-xs text-gray-400">{institutionId.length}/{expectedIdLength(role)} digits</div>
+
+                {lookingUp && (
+                  <div className="mt-3 flex items-center justify-center gap-2 text-sm" style={{ color: '#6c63ff' }}>
+                    <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                    </svg>
+                    Looking up member...
+                  </div>
+                )}
+
+                {memberFound && (
+                  <div className="mt-3 rounded-xl border border-green-200 bg-green-50 p-3">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-green-700">
+                      <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                      Member Found — Info Auto-filled
+                    </div>
+                  </div>
+                )}
+
+                {notFound && (
+                  <div className="mt-3 rounded-xl border border-yellow-200 bg-yellow-50 p-3">
+                    <div className="text-sm font-semibold text-yellow-700">Member Not Found</div>
+                    <p className="mt-1 text-xs text-yellow-600">Please fill in the details below to register.</p>
+                  </div>
+                )}
+              </div>
+
+              {/* Patient Information — Clinic Admission Slip */}
+              <div className="rounded-2xl bg-white p-6 shadow-sm">
+                <h3 className="mb-4 text-sm font-bold uppercase tracking-wider text-gray-500">Patient Information</h3>
+
+                <label className="block text-sm font-medium text-gray-700">Full Name</label>
+                <input
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Enter full name"
+                  className={inputClass}
+                />
+
+                {/* Sex */}
+                <label className="mt-4 block text-sm font-medium text-gray-700">Sex</label>
+                <div className="mt-1 flex gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setSex('Male')}
+                    className={`flex-1 rounded-xl border-2 py-3 text-sm font-semibold transition-colors ${
+                      sex === 'Male' ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-gray-200 text-gray-600 hover:border-indigo-200'
+                    }`}
+                  >
+                    Male
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSex('Female')}
+                    className={`flex-1 rounded-xl border-2 py-3 text-sm font-semibold transition-colors ${
+                      sex === 'Female' ? 'border-indigo-500 bg-indigo-50 text-indigo-700' : 'border-gray-200 text-gray-600 hover:border-indigo-200'
+                    }`}
+                  >
+                    Female
+                  </button>
+                </div>
+
+                {/* Age */}
+                <label className="mt-4 block text-sm font-medium text-gray-700">Age</label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={age}
+                  onChange={(e) => setAge(e.target.value.replace(/\D/g, '').slice(0, 3))}
+                  placeholder="Enter age"
+                  className={inputClass}
+                />
+
+                {/* Conditional: Student fields */}
+                {role === 'student' && (
+                  <>
+                    <label className="mt-4 block text-sm font-medium text-gray-700">Grade Level</label>
+                    <select
+                      value={gradeLevel}
+                      onChange={(e) => setGradeLevel(e.target.value)}
+                      className={inputClass}
+                    >
+                      <option value="">-- Select Grade Level --</option>
+                      <option value="Grade 7">Grade 7</option>
+                      <option value="Grade 8">Grade 8</option>
+                      <option value="Grade 9">Grade 9</option>
+                      <option value="Grade 10">Grade 10</option>
+                      <option value="Grade 11">Grade 11</option>
+                      <option value="Grade 12">Grade 12</option>
+                    </select>
+
+                    <label className="mt-4 block text-sm font-medium text-gray-700">Section</label>
+                    <input
+                      type="text"
+                      value={section}
+                      onChange={(e) => setSection(e.target.value)}
+                      placeholder="Enter section"
+                      className={inputClass}
+                    />
+                  </>
+                )}
+
+                {/* Conditional: Employee fields */}
+                {role === 'employee' && (
+                  <>
+                    <label className="mt-4 block text-sm font-medium text-gray-700">Department / Position</label>
+                    <input
+                      type="text"
+                      value={department}
+                      onChange={(e) => setDepartment(e.target.value)}
+                      placeholder="Enter department or position"
+                      className={inputClass}
+                    />
+                  </>
+                )}
+
+                <label className="mt-4 block text-sm font-medium text-gray-700">Address</label>
+                <input
+                  type="text"
+                  value={address}
+                  onChange={(e) => setAddress(e.target.value)}
+                  placeholder="Enter address"
+                  className={inputClass}
+                />
+
+                <label className="mt-4 block text-sm font-medium text-gray-700">Contact Number</label>
+                <input
+                  type="text"
+                  inputMode="tel"
+                  value={contactNumber}
+                  onChange={(e) => setContactNumber(e.target.value)}
+                  placeholder="e.g., 09171234567"
+                  className={inputClass}
+                />
+              </div>
+
+              {/* Guardian Info (Students only) */}
+              {role === 'student' && (
+                <div className="rounded-2xl bg-white p-6 shadow-sm">
+                  <h3 className="mb-4 text-sm font-bold uppercase tracking-wider text-gray-500">Parent / Guardian</h3>
+
+                  <label className="block text-sm font-medium text-gray-700">Guardian Name</label>
+                  <input
+                    type="text"
+                    value={guardianName}
+                    onChange={(e) => setGuardianName(e.target.value)}
+                    placeholder="Enter parent/guardian name"
+                    className={inputClass}
+                  />
+
+                  <label className="mt-4 block text-sm font-medium text-gray-700">Guardian Contact Number</label>
+                  <input
+                    type="text"
+                    inputMode="tel"
+                    value={guardianContact}
+                    onChange={(e) => setGuardianContact(e.target.value)}
+                    placeholder="e.g., 09171234567"
+                    className={inputClass}
+                  />
+                </div>
+              )}
+
+              {/* Allergies */}
+              <div className="rounded-2xl bg-white p-6 shadow-sm">
+                <label className="block text-sm font-medium text-gray-700">Known Allergies</label>
+                <input
+                  type="text"
+                  value={allergies}
+                  onChange={(e) => setAllergies(e.target.value)}
+                  placeholder="e.g., Peanuts, Penicillin (or leave blank)"
+                  className={inputClass}
+                />
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-600">{error}</div>
+          )}
+        </div>
+      </div>
+
+      {mode === 'manual' && (
+        <div className="border-t bg-white px-6 py-4">
+          <div className="mx-auto max-w-md">
+            <button
+              onClick={handleSubmit}
+              disabled={!isValidId(institutionId, role) || !name.trim() || !sex}
+              className="w-full rounded-xl py-4 text-sm font-semibold text-white transition-all disabled:cursor-not-allowed disabled:opacity-40"
+              style={{ background: '#1a1a4e' }}
+            >
+              Continue to Vital Signs
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
